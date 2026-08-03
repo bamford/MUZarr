@@ -12,10 +12,9 @@ Timing uses ``pytest-benchmark`` when available. Memory is measured as the
 process RSS delta via :mod:`psutil` (capturing NumPy/C allocations that
 ``tracemalloc`` misses).
 
-Note: kerchunk/VirtualiZarr expose each FITS image extension as a single
-chunk, so partial reads may still touch the full extension payload. The
-benchmarks therefore emphasize workflow cost (open + xarray ops vs MPDAF
-object construction + ops), not idealized chunked cloud reads.
+Note: MUZarr rechunks each FITS extension along wavelength into contiguous
+full-plane ManifestStore chunks. Benchmarks compare that lazy xarray path
+with MPDAF's Cube workflow.
 """
 
 from __future__ import annotations
@@ -324,7 +323,7 @@ def run_comparison_report(cube_path: Path) -> dict[str, Any]:
         "operations": operations,
         "notes": (
             "RSS deltas are process-level and include allocator overhead. "
-            "FITS extensions are virtualized as one chunk each."
+            "MUZarr uses spectral ManifestStore chunks over the FITS byte ranges."
         ),
     }
 
