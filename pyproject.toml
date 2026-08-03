@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "muzarr"
-version = "0.1.0"
+version = "0.2.0"
 description = "Open MUSE FITS datacubes as xarray Datasets via VirtualiZarr"
 readme = "README.md"
 license = { file = "LICENSE" }

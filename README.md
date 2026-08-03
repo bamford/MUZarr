@@ -113,20 +113,50 @@ Example on a synthetic `(3682, 308, 315)` float32 cube (**2.66 GiB** on disk; MU
 
 \*Later MPDAF RSS deltas can read ~0 because the `Cube` already holds DATA/STAT in process memory after the first heavy op. MUZarr stays lazy; white-light is the clearest like-for-like memory comparison. Spaxel spectra are strided in C-order FITS, so MUZarr still touches every spectral chunk.
 
+## Achlys-style sky / multi-exposure helpers
+
+```python
+import muzarr
+
+with muzarr.open_exposures("/data/cubes") as cat:          # *DATACUBE*.fits
+    print(cat.summary())                                   # cheap header peek
+    ds = cat[0]
+    white = ds.muzarr.mean_image()                         # FoV collapse
+    oh = ds.muzarr.band_image(windows=[(8340, 8350)])
+    sky = ds.muzarr.sky_spectrum(sky_mask, quantiles=(0.16, 0.5, 0.84))
+    flux = ds.muzarr.to_numpy(apply_dq=True)               # explicit dense hand-off
+```
+
+See [`examples/sky_residual_multi_exposure.md`](examples/sky_residual_multi_exposure.md).
+
+| Helper | Role |
+|---|---|
+| `mean_image` / `band_image` | Window or mask FoV collapses (chunk-limited λ I/O) |
+| `flux_masked` / `apply_dq=` | `dq == 0` good; nonzero → NaN |
+| `sky_spectrum` | Spatial-mask quantiles, reduced per spectral chunk |
+| `to_numpy` / `muzarr.load` | Explicit materialization for NMF / sklearn |
+| `open_exposures` / `peek_header` | Multi-file catalog + header-only peek |
+| `remap_mask_from` / windows | Cross-cube spectral mask alignment |
+| `spectral_stride=` | Keep every Nth plane in the ManifestStore |
+
 ## API
 
 ```python
 muzarr.open_cube(
     path,
     *,
-    extensions=None,     # default: DATA, STAT, DQ (if present)
-    rename_vars=True,    # DATA→flux, STAT→variance, DQ→dq
-    chunks="auto",       # spectral virtual chunks; int / {"wavelength": n} / None
-    load=False,          # True loads arrays into memory
+    extensions=None,        # default: DATA, STAT, DQ (if present)
+    rename_vars=True,       # DATA→flux, STAT→variance, DQ→dq
+    chunks="auto",          # spectral virtual chunks; int / {"wavelength": n} / None
+    spectral_stride=1,      # keep every Nth λ plane (prototyping)
+    apply_dq=False,         # lazy DQ-mask flux on open (or use ds.muzarr.flux_masked)
+    load=False,             # True loads arrays into memory
     drop_variables=None,
 )
 
-muzarr.open_virtual_cube(path, ...)  # VirtualiZarr ManifestArray Dataset
+muzarr.open_virtual_cube(path, ...)
+muzarr.open_exposures(paths_or_glob, chunks="auto", spectral_stride=1)
+muzarr.peek_header(path)
 ```
 
 ## License
