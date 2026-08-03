@@ -1,0 +1,63 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "muzarr"
+version = "0.1.0"
+description = "Open MUSE FITS datacubes as xarray Datasets via VirtualiZarr"
+readme = "README.md"
+license = { file = "LICENSE" }
+authors = [{ name = "Steven Bamford" }]
+requires-python = ">=3.10"
+keywords = ["MUSE", "xarray", "zarr", "virtualizarr", "astronomy", "IFS"]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Intended Audience :: Science/Research",
+  "License :: OSI Approved :: MIT License",
+  "Programming Language :: Python :: 3",
+  "Topic :: Scientific/Engineering :: Astronomy",
+]
+dependencies = [
+  "astropy>=6.0",
+  "numpy>=1.24",
+  "obspec_utils>=0.9",
+  "obstore>=0.11",
+  "virtualizarr[fits]>=2.0",
+  "xarray>=2024.1",
+  "zarr>=3.0",
+]
+
+[project.optional-dependencies]
+dask = ["dask"]
+bench = ["mpdaf>=3.6", "psutil>=5.9", "pytest-benchmark>=4.0"]
+test = [
+  "dask",
+  "mpdaf>=3.6",
+  "psutil>=5.9",
+  "pytest>=8.0",
+  "pytest-benchmark>=4.0",
+]
+all = ["muzarr[dask,bench,test]"]
+
+[project.urls]
+Homepage = "https://github.com/bamford/MUZarr"
+Repository = "https://github.com/bamford/MUZarr"
+
+[tool.setuptools.packages.find]
+include = ["muzarr*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = [
+  "--strict-markers",
+  "--benchmark-columns=min,mean,stddev,rounds,iterations",
+  "--benchmark-warmup=on",
+]
+markers = [
+  "benchmark: performance benchmarks comparing MUZarr and MPDAF",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
