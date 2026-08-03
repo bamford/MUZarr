@@ -72,7 +72,7 @@ ds = muzarr.open_cube("DATACUBE.fits", chunks=None)    # kerchunk single-chunk l
 ## Tests
 
 ```bash
-pytest
+pytest   # unit tests; realistic benchmarks are deselected by default
 ```
 
 The suite builds synthetic MUSE-like cubes (no large downloads required) and checks:
@@ -82,31 +82,36 @@ The suite builds synthetic MUSE-like cubes (no large downloads required) and che
 - wavelength coordinates and WCS
 - header/accessor behaviour
 - white-light, mean spectrum, subcube, and spaxel operations
+- spectral ManifestStore chunking
 
 ## Benchmarks vs MPDAF
+
+Benchmarks use a **typical reduced MUSE cube** shape `(3682, 308, 315)` (~1.4 GiB float32 per DATA/STAT extension, ~2.7 GiB FITS file).
 
 ```bash
 pytest -m benchmark
 # or
-python3 scripts/run_benchmarks.py --shape 800 80 80
+python3 scripts/run_benchmarks.py
 ```
 
-Benchmarks compare wall time and process RSS delta for open, white-light image, mean spectrum, subcube extraction, and single-spaxel spectrum. Example on a synthetic `(800, 80, 80)` float32 cube (~39 MiB on disk):
+Override with `--shape nz ny nx` or `MUZARR_BENCH_SHAPE=nz,ny,nx`.
+
+Example on a synthetic `(3682, 308, 315)` float32 cube (**2.66 GiB** on disk; MUZarr spectral chunks of 14 wavelength planes):
 
 | Operation | Library | Time (ms) | RSS delta (MiB) |
 |---|---|---:|---:|
-| open | muzarr | 36 | 1.0 |
-| open | mpdaf | 7 | 0.7 |
-| white_light | muzarr | 34 | 76 |
-| white_light | mpdaf | 119 | 83 |
-| mean_spectrum | muzarr | 15 | 11 |
-| mean_spectrum | mpdaf | 31 | 4.9 |
-| subcube | muzarr | 5 | 0.1 |
-| subcube | mpdaf | 2 | 0.0 |
-| spaxel_spectrum | muzarr | 9 | 9.8 |
-| spaxel_spectrum | mpdaf | 1 | 0.0 |
+| open | muzarr | 37 | 0.9 |
+| open | mpdaf | 7 | 0.6 |
+| white_light | muzarr | 470 | 159 |
+| white_light | mpdaf | 6477 | 5792 |
+| mean_spectrum | muzarr | 498 | 14 |
+| mean_spectrum | mpdaf | 2756 | 0\* |
+| subcube | muzarr | 17 | 10 |
+| subcube | mpdaf | 2 | 0\* |
+| spaxel_spectrum | muzarr | 285 | 16 |
+| spaxel_spectrum | mpdaf | 2 | 0\* |
 
-MUZarr opens with spectral ManifestStore chunks; MPDAF loads its usual in-memory/`Cube` objects. Re-run the script on your hardware for local numbers.
+\*Later MPDAF RSS deltas can read ~0 because the `Cube` already holds DATA/STAT in process memory after the first heavy op. MUZarr stays lazy; white-light is the clearest like-for-like memory comparison. Spaxel spectra are strided in C-order FITS, so MUZarr still touches every spectral chunk.
 
 ## API
 

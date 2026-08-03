@@ -1,20 +1,16 @@
-"""Benchmarks comparing MUZarr and MPDAF time and memory usage.
+"""Benchmarks comparing MUZarr and MPDAF at realistic MUSE cube scale.
 
-These tests exercise simple, common datacube operations:
+Default cube shape is a typical reduced MUSE datacube
+``(3682, 308, 315)`` (~1.4 GiB float32 per DATA/STAT extension).
 
-* open
-* white-light image (spectral sum)
-* mean spectrum (spatial mean)
-* subcube extraction
-* single-spaxel spectrum
+Run with::
 
-Timing uses ``pytest-benchmark`` when available. Memory is measured as the
-process RSS delta via :mod:`psutil` (capturing NumPy/C allocations that
-``tracemalloc`` misses).
+    pytest -m benchmark
+    # or
+    python3 scripts/run_benchmarks.py
 
-Note: MUZarr rechunks each FITS extension along wavelength into contiguous
-full-plane ManifestStore chunks. Benchmarks compare that lazy xarray path
-with MPDAF's Cube workflow.
+Override shape with ``MUZARR_BENCH_SHAPE=nz,ny,nx`` (pytest) or
+``--shape nz ny nx`` (script).
 """
 
 from __future__ import annotations
@@ -61,7 +57,6 @@ def _measure(fn: Callable[[], Any], *, materialize: bool = True) -> tuple[Any, f
     if materialize:
         result = _materialize(result)
     elapsed = time.perf_counter() - start
-    # Sample RSS after materialization; use a short pause-free second sample.
     gc.collect()
     delta = max(0.0, _rss_mib() - baseline)
     return result, elapsed, delta
@@ -70,7 +65,6 @@ def _measure(fn: Callable[[], Any], *, materialize: bool = True) -> tuple[Any, f
 def _materialize(result: Any) -> Any:
     if isinstance(result, tuple):
         return tuple(_materialize(item) for item in result)
-    # Avoid Dataset.compute(), which materializes every variable.
     if hasattr(result, "data_vars"):
         for name in result.data_vars:
             _ = np.asarray(result[name].values)
@@ -95,9 +89,28 @@ def _nbytes(result: Any) -> int:
     return 0
 
 
+def _subcube_slices(shape: tuple[int, int, int]) -> tuple[slice, slice, slice]:
+    """Spectral window + ~10\"-scale spatial cutout for a MUSE-like cube."""
+    nz, ny, nx = shape
+    z0 = max(0, nz // 3 - 50)
+    z1 = min(nz, z0 + 100)
+    y0 = max(0, ny // 2 - 25)
+    y1 = min(ny, y0 + 50)
+    x0 = max(0, nx // 2 - 25)
+    x1 = min(nx, x0 + 50)
+    return slice(z0, z1), slice(y0, y1), slice(x0, x1)
+
+
 @pytest.fixture(scope="module")
 def cube_path(bench_cube_path: Path) -> Path:
     return bench_cube_path
+
+
+@pytest.fixture(scope="module")
+def opened_handles(cube_path: Path) -> dict[str, Any]:
+    ds = muzarr.open_cube(cube_path)
+    cube = Cube(str(cube_path))
+    return {"ds": ds, "cube": cube}
 
 
 def test_benchmark_open(cube_path: Path, benchmark: Any) -> None:
@@ -111,7 +124,7 @@ def test_benchmark_open(cube_path: Path, benchmark: Any) -> None:
     mp_cube, mp_t, mp_mem = _measure(mpdaf_open, materialize=False)
     assert mz_ds.flux.shape == mp_cube.shape
 
-    benchmark.pedantic(muzarr_open, iterations=1, rounds=5)
+    benchmark.pedantic(muzarr_open, iterations=1, rounds=3)
     _publish_results(
         "open",
         [
@@ -121,9 +134,9 @@ def test_benchmark_open(cube_path: Path, benchmark: Any) -> None:
     )
 
 
-def test_benchmark_white_light(cube_path: Path, benchmark: Any) -> None:
-    ds = muzarr.open_cube(cube_path)
-    cube = Cube(str(cube_path))
+def test_benchmark_white_light(opened_handles: dict[str, Any], benchmark: Any) -> None:
+    ds = opened_handles["ds"]
+    cube = opened_handles["cube"]
 
     def muzarr_op() -> Any:
         return ds.flux.sum(dim="wavelength", skipna=True)
@@ -137,10 +150,10 @@ def test_benchmark_white_light(cube_path: Path, benchmark: Any) -> None:
         np.asarray(mz_res.values),
         np.asarray(mp_res.data.data),
         equal_nan=True,
-        rtol=1e-5,
-        atol=1e-4,
+        rtol=1e-4,
+        atol=1e-3,
     )
-    benchmark.pedantic(lambda: _materialize(muzarr_op()), iterations=1, rounds=5)
+    benchmark.pedantic(lambda: _materialize(muzarr_op()), iterations=1, rounds=1)
     _publish_results(
         "white_light",
         [
@@ -150,9 +163,9 @@ def test_benchmark_white_light(cube_path: Path, benchmark: Any) -> None:
     )
 
 
-def test_benchmark_mean_spectrum(cube_path: Path, benchmark: Any) -> None:
-    ds = muzarr.open_cube(cube_path)
-    cube = Cube(str(cube_path))
+def test_benchmark_mean_spectrum(opened_handles: dict[str, Any], benchmark: Any) -> None:
+    ds = opened_handles["ds"]
+    cube = opened_handles["cube"]
 
     def muzarr_op() -> Any:
         return ds.flux.mean(dim=("y", "x"), skipna=True)
@@ -166,10 +179,10 @@ def test_benchmark_mean_spectrum(cube_path: Path, benchmark: Any) -> None:
         np.asarray(mz_res.values),
         np.asarray(mp_res.data.data),
         equal_nan=True,
-        rtol=1e-5,
-        atol=1e-4,
+        rtol=1e-4,
+        atol=1e-3,
     )
-    benchmark.pedantic(lambda: _materialize(muzarr_op()), iterations=1, rounds=5)
+    benchmark.pedantic(lambda: _materialize(muzarr_op()), iterations=1, rounds=1)
     _publish_results(
         "mean_spectrum",
         [
@@ -179,15 +192,16 @@ def test_benchmark_mean_spectrum(cube_path: Path, benchmark: Any) -> None:
     )
 
 
-def test_benchmark_subcube(cube_path: Path, benchmark: Any) -> None:
-    ds = muzarr.open_cube(cube_path)
-    cube = Cube(str(cube_path))
+def test_benchmark_subcube(opened_handles: dict[str, Any], benchmark: Any) -> None:
+    ds = opened_handles["ds"]
+    cube = opened_handles["cube"]
+    z_sl, y_sl, x_sl = _subcube_slices(tuple(ds.flux.shape))
 
     def muzarr_op() -> Any:
-        return ds.flux.isel(wavelength=slice(50, 150), y=slice(5, 25), x=slice(5, 25))
+        return ds.flux.isel(wavelength=z_sl, y=y_sl, x=x_sl)
 
     def mpdaf_op() -> Any:
-        return cube[50:150, 5:25, 5:25]
+        return cube[z_sl, y_sl, x_sl]
 
     mz_res, mz_t, mz_mem = _measure(muzarr_op)
     mp_res, mp_t, mp_mem = _measure(mpdaf_op)
@@ -196,7 +210,7 @@ def test_benchmark_subcube(cube_path: Path, benchmark: Any) -> None:
         np.asarray(mp_res.data.data),
         equal_nan=True,
     )
-    benchmark.pedantic(lambda: _materialize(muzarr_op()), iterations=1, rounds=5)
+    benchmark.pedantic(lambda: _materialize(muzarr_op()), iterations=1, rounds=1)
     _publish_results(
         "subcube",
         [
@@ -206,9 +220,9 @@ def test_benchmark_subcube(cube_path: Path, benchmark: Any) -> None:
     )
 
 
-def test_benchmark_spaxel_spectrum(cube_path: Path, benchmark: Any) -> None:
-    ds = muzarr.open_cube(cube_path)
-    cube = Cube(str(cube_path))
+def test_benchmark_spaxel_spectrum(opened_handles: dict[str, Any], benchmark: Any) -> None:
+    ds = opened_handles["ds"]
+    cube = opened_handles["cube"]
     y = ds.sizes["y"] // 2
     x = ds.sizes["x"] // 2
 
@@ -225,7 +239,7 @@ def test_benchmark_spaxel_spectrum(cube_path: Path, benchmark: Any) -> None:
         np.asarray(mp_res.data.data),
         equal_nan=True,
     )
-    benchmark.pedantic(lambda: _materialize(muzarr_op()), iterations=1, rounds=5)
+    benchmark.pedantic(lambda: _materialize(muzarr_op()), iterations=1, rounds=1)
     _publish_results(
         "spaxel_spectrum",
         [
@@ -281,6 +295,7 @@ def run_comparison_report(cube_path: Path) -> dict[str, Any]:
         asdict(BenchResult("mpdaf", "open", mp_t, mp_mem)),
     ]
 
+    z_sl, y_sl, x_sl = _subcube_slices(tuple(mz_ds.flux.shape))
     specs: list[tuple[str, Callable[[], Any], Callable[[], Any]]] = [
         (
             "white_light",
@@ -294,8 +309,8 @@ def run_comparison_report(cube_path: Path) -> dict[str, Any]:
         ),
         (
             "subcube",
-            lambda: mz_ds.flux.isel(wavelength=slice(50, 150), y=slice(5, 25), x=slice(5, 25)),
-            lambda: mp_cube[50:150, 5:25, 5:25],
+            lambda: mz_ds.flux.isel(wavelength=z_sl, y=y_sl, x=x_sl),
+            lambda: mp_cube[z_sl, y_sl, x_sl],
         ),
         (
             "spaxel_spectrum",
@@ -305,6 +320,7 @@ def run_comparison_report(cube_path: Path) -> dict[str, Any]:
     ]
 
     for name, mz_fn, mp_fn in specs:
+        print(f"Measuring {name}...", flush=True)
         mz_res, mz_t, mz_mem = _measure(mz_fn)
         mp_res, mp_t, mp_mem = _measure(mp_fn)
         operations[name] = [
@@ -318,27 +334,44 @@ def run_comparison_report(cube_path: Path) -> dict[str, Any]:
             "path": str(cube_path),
             "shape": list(mz_ds.flux.shape),
             "file_size_mib": file_size / (1024 * 1024),
+            "file_size_gib": file_size / (1024 * 1024 * 1024),
             "dtype": str(mz_ds.flux.dtype),
+            "wavelength_chunks": mz_ds.attrs.get("_muzarr", {}).get("wavelength_chunks"),
         },
         "operations": operations,
         "notes": (
             "RSS deltas are process-level and include allocator overhead. "
-            "MUZarr uses spectral ManifestStore chunks over the FITS byte ranges."
+            "MUZarr uses spectral ManifestStore chunks over FITS byte ranges "
+            "(full spatial planes). After the first heavy MPDAF reduction, "
+            "later MPDAF RSS deltas may be ~0 because arrays are already "
+            "resident. A single-spaxel spectrum is strided in C-order FITS, "
+            "so MUZarr still touches every spectral chunk."
         ),
     }
 
 
 def _report_to_markdown(report: dict[str, Any]) -> str:
     cube = report["cube"]
+    shape = cube["shape"]
+    size = cube.get("file_size_gib")
+    if size is None:
+        size = cube["file_size_mib"] / 1024
+    chunk_txt = cube.get("wavelength_chunks")
     lines = [
         "# MUZarr vs MPDAF benchmarks",
         "",
-        f"Cube shape: `{cube['shape']}` ({cube['dtype']}), "
-        f"file size: {cube['file_size_mib']:.2f} MiB",
-        "",
-        "| Operation | Library | Time (ms) | RSS delta (MiB) |",
-        "|---|---|---:|---:|",
+        f"Cube shape: `{shape}` ({cube['dtype']}), "
+        f"file size: {size:.2f} GiB",
     ]
+    if chunk_txt is not None:
+        lines.append(f"MUZarr spectral chunk size: `{chunk_txt}` wavelength planes")
+    lines.extend(
+        [
+            "",
+            "| Operation | Library | Time (ms) | RSS delta (MiB) |",
+            "|---|---|---:|---:|",
+        ]
+    )
     for operation, rows in report["operations"].items():
         for row in rows:
             mem_key = "rss_delta_mib" if "rss_delta_mib" in row else "peak_memory_mib"

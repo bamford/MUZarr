@@ -51,11 +51,12 @@ include = ["muzarr*"]
 testpaths = ["tests"]
 addopts = [
   "--strict-markers",
+  "-m not benchmark",
   "--benchmark-columns=min,mean,stddev,rounds,iterations",
   "--benchmark-warmup=on",
 ]
 markers = [
-  "benchmark: performance benchmarks comparing MUZarr and MPDAF",
+  "benchmark: realistic-scale MUZarr vs MPDAF benchmarks (large FITS cube)",
 ]
 
 [tool.ruff]
