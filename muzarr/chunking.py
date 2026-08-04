@@ -191,6 +191,83 @@ def rechunk_manifest_store(
     return ManifestStore(group=group, registry=store._registry)
 
 
+def stride_manifest_array(
+    array: ManifestArray,
+    *,
+    spectral_stride: int,
+) -> ManifestArray:
+    """Keep every ``spectral_stride``-th plane as its own virtual chunk.
+
+    Each retained plane is a contiguous FITS byte range, so subsequent lazy
+    reads touch only those planes (unlike client-side ``isel`` after a fat
+    spectral chunk load).
+    """
+    if spectral_stride <= 1:
+        return array
+    if array.ndim == 0:
+        return array
+
+    nwave = int(array.shape[0])
+    indices = list(range(0, nwave, spectral_stride))
+    if not indices:
+        return array
+    if len(indices) == nwave and int(array.metadata.chunk_grid.chunk_shape[0]) == 1:
+        return array
+
+    # Prefer splitting from a single source chunk (original FITS extension).
+    if len(array.manifest.dict()) == 1:
+        entry = next(iter(array.manifest.dict().values()))
+        path = entry["path"]
+        base_offset = int(entry["offset"])
+        plane = _plane_nbytes(array)
+        n_keep = len(indices)
+        grid_shape = (n_keep,) + (1,) * (array.ndim - 1)
+        paths = np.empty(grid_shape, dtype=np.dtypes.StringDType())
+        offsets = np.empty(grid_shape, dtype=np.uint64)
+        lengths = np.empty(grid_shape, dtype=np.uint64)
+        plane_bytes = np.uint64(plane)
+        for out_i, src_i in enumerate(indices):
+            paths[out_i, ...] = path
+            offsets[out_i, ...] = np.uint64(base_offset + src_i * plane)
+            lengths[out_i, ...] = plane_bytes
+        manifest = ChunkManifest.from_arrays(
+            paths=paths,
+            offsets=offsets,
+            lengths=lengths,
+            validate_paths=False,
+        )
+        new_shape = [n_keep, *array.shape[1:]]
+        metadata = copy_and_replace_metadata(
+            array.metadata,
+            new_shape=new_shape,
+            new_chunks=[1, *array.shape[1:]],
+        )
+        return ManifestArray(metadata=metadata, chunkmanifest=manifest)
+
+    # Already multi-chunk: concatenate single-plane ManifestArray views.
+    parts = [array[i : i + 1, ...] for i in indices]
+    if len(parts) == 1:
+        return parts[0]
+    return np.concatenate(parts, axis=0)
+
+
+def stride_manifest_store(
+    store: ManifestStore,
+    *,
+    spectral_stride: int,
+) -> ManifestStore:
+    """Apply :func:`stride_manifest_array` to every array in ``store``."""
+    if spectral_stride <= 1:
+        return store
+    arrays = {
+        name: stride_manifest_array(array, spectral_stride=spectral_stride)
+        for name, array in store._group.arrays.items()
+    }
+    attributes = dict(store._group.metadata.attributes)
+    group = ManifestGroup(arrays=arrays, attributes=attributes)
+    return ManifestStore(group=group, registry=store._registry)
+
+
 def resolve_wavelength_chunks(
     chunks: Any,
     *,

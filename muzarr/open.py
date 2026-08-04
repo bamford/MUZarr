@@ -11,8 +11,13 @@ from virtualizarr import open_virtual_dataset
 from virtualizarr.parsers import FITSParser
 
 from muzarr._registry import local_file_url, local_registry
-from muzarr.chunking import rechunk_manifest_store, resolve_wavelength_chunks
-from muzarr.coords import coordinate_arrays
+from muzarr.chunking import (
+    rechunk_manifest_store,
+    resolve_wavelength_chunks,
+    stride_manifest_store,
+)
+from muzarr.coords import coordinate_arrays, spectral_coordinates
+from muzarr.dq import apply_dq_mask
 from muzarr.headers import (
     extension_attrs_from_header,
     header_to_dict,
@@ -139,6 +144,7 @@ def _parse_manifest_store(
     registry: Any,
     extensions: list[str],
     wavelength_chunks: int | None,
+    spectral_stride: int = 1,
 ):
     parser = FITSParser(
         reader_options={
@@ -147,9 +153,25 @@ def _parse_manifest_store(
         }
     )
     store = parser(url=url, registry=registry)
+    # Stride first from the original single-chunk HDU so retained planes stay
+    # independent byte ranges; then apply spectral chunk grouping if requested.
+    if spectral_stride > 1:
+        store = stride_manifest_store(store, spectral_stride=spectral_stride)
+        # After stride, planes are 1-thick chunks; optional regrouping would
+        # require contiguous kept planes, which stride breaks. Keep stride chunks.
+        return store
     if wavelength_chunks is not None:
         store = rechunk_manifest_store(store, wavelength_chunks=wavelength_chunks)
     return store
+
+
+def _apply_dq_inplace(ds: xr.Dataset) -> xr.Dataset:
+    flux_name = "flux" if "flux" in ds else "DATA" if "DATA" in ds else None
+    dq_name = "dq" if "dq" in ds else "DQ" if "DQ" in ds else None
+    if flux_name is None or dq_name is None:
+        return ds
+    masked = apply_dq_mask(ds[flux_name], ds[dq_name])
+    return ds.assign({flux_name: masked})
 
 
 def open_cube(
@@ -158,6 +180,8 @@ def open_cube(
     extensions: Iterable[str] | None = None,
     rename_vars: bool = True,
     chunks: ChunksArg = "auto",
+    spectral_stride: int = 1,
+    apply_dq: bool = False,
     load: bool = False,
     drop_variables: Iterable[str] | None = None,
     registry: Any | None = None,
@@ -191,6 +215,15 @@ def open_cube(
         * ``None``: keep kerchunk's single-chunk-per-extension layout.
 
         When Dask is installed, the Dataset is opened with those Zarr chunks.
+        Ignored when ``spectral_stride > 1`` (stride uses one-plane chunks).
+    spectral_stride:
+        Keep every Nth wavelength plane in the ManifestStore (prototyping).
+        Cooperates with virtualization by retaining only those plane byte
+        ranges. Default ``1`` keeps the full spectral axis.
+    apply_dq:
+        If True, replace flux with a lazy DQ-masked array (``dq == 0`` good).
+        Prefer ``ds.muzarr.flux_masked`` / per-method ``apply_dq`` when you want
+        the raw flux retained alongside a masked view.
     load:
         If True, load array values into memory immediately.
     drop_variables:
@@ -206,6 +239,9 @@ def open_cube(
         Dataset with dimensions ``(wavelength, y, x)``, spectral coordinates,
         and FITS header metadata available via ``ds.attrs`` and ``ds.muzarr``.
     """
+    if spectral_stride < 1:
+        raise ValueError("spectral_stride must be >= 1")
+
     path = Path(path).expanduser().resolve()
     if not path.is_file():
         raise FileNotFoundError(path)
@@ -226,9 +262,10 @@ def open_cube(
         registry=registry,
         extensions=present,
         wavelength_chunks=wavelength_chunks,
+        spectral_stride=spectral_stride,
     )
     # Record the snapped chunk size actually used in the ManifestStore.
-    if wavelength_chunks is not None and store._group.arrays:
+    if store._group.arrays:
         sample = next(iter(store._group.arrays.values()))
         wavelength_chunks = int(sample.metadata.chunk_grid.chunk_shape[0])
 
@@ -257,6 +294,26 @@ def open_cube(
         rename_vars=rename_vars,
         wavelength_chunks=wavelength_chunks,
     )
+    ds.attrs["_muzarr"]["spectral_stride"] = int(spectral_stride)
+
+    # Stride thins the wavelength axis: rebuild coordinates from the thinned data.
+    if spectral_stride > 1 and "wavelength" in ds.dims:
+        data_header = extension_headers.get("DATA") or next(
+            iter(extension_headers.values())
+        )
+        full_wave, wave_unit = spectral_coordinates(data_header, shape[0])
+        thinned = full_wave[::spectral_stride]
+        ds = ds.assign_coords(
+            wavelength=xr.DataArray(
+                thinned,
+                dims=("wavelength",),
+                attrs={"units": wave_unit, "long_name": "wavelength"},
+            )
+        )
+
+    if apply_dq:
+        ds = _apply_dq_inplace(ds)
+        ds.attrs["_muzarr"]["apply_dq"] = True
 
     if drop_variables:
         drop = [name for name in drop_variables if name in ds]
@@ -272,6 +329,7 @@ def open_virtual_cube(
     extensions: Iterable[str] | None = None,
     rename_vars: bool = True,
     chunks: ChunksArg = "auto",
+    spectral_stride: int = 1,
     registry: Any | None = None,
 ) -> xr.Dataset:
     """Open a MUSE cube as a VirtualiZarr virtual Dataset (ManifestArrays).
@@ -279,6 +337,9 @@ def open_virtual_cube(
     This keeps chunk references only and is useful for inspecting metadata or
     serializing virtual references. For analysis, prefer :func:`open_cube`.
     """
+    if spectral_stride < 1:
+        raise ValueError("spectral_stride must be >= 1")
+
     path = Path(path).expanduser().resolve()
     if not path.is_file():
         raise FileNotFoundError(path)
@@ -299,12 +360,13 @@ def open_virtual_cube(
         registry=registry,
         extensions=present,
         wavelength_chunks=wavelength_chunks,
+        spectral_stride=spectral_stride,
     )
-    if wavelength_chunks is not None and store._group.arrays:
+    if store._group.arrays:
         sample = next(iter(store._group.arrays.values()))
         wavelength_chunks = int(sample.metadata.chunk_grid.chunk_shape[0])
     ds = store.to_virtual_dataset()
-    return _normalize_dataset(
+    ds = _normalize_dataset(
         ds,
         path=path,
         primary_header=primary_header,
@@ -312,3 +374,18 @@ def open_virtual_cube(
         rename_vars=rename_vars,
         wavelength_chunks=wavelength_chunks,
     )
+    ds.attrs["_muzarr"]["spectral_stride"] = int(spectral_stride)
+    if spectral_stride > 1 and "wavelength" in ds.dims:
+        data_header = extension_headers.get("DATA") or next(
+            iter(extension_headers.values())
+        )
+        full_wave, wave_unit = spectral_coordinates(data_header, shape[0])
+        thinned = full_wave[::spectral_stride]
+        ds = ds.assign_coords(
+            wavelength=xr.DataArray(
+                thinned,
+                dims=("wavelength",),
+                attrs={"units": wave_unit, "long_name": "wavelength"},
+            )
+        )
+    return ds
